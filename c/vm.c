@@ -507,6 +507,11 @@ static InterpretResult run() {
 //< Calls and Functions push-local
         break;
       }
+      case OP_GET_LOCAL_LONG: {
+        uint16_t slot = READ_SHORT();
+        push(frame->slots[slot]);
+        break;
+      }
 //< Local Variables interpret-get-local
 //> Local Variables interpret-set-local
       case OP_SET_LOCAL: {
@@ -517,6 +522,11 @@ static InterpretResult run() {
 //> Calls and Functions set-local
         frame->slots[slot] = peek(0);
 //< Calls and Functions set-local
+        break;
+      }
+      case OP_SET_LOCAL_LONG: {
+        uint16_t slot = READ_SHORT();
+        frame->slots[slot] = peek(0);
         break;
       }
 //< Local Variables interpret-set-local
@@ -633,6 +643,9 @@ static InterpretResult run() {
         push(BOOL_VAL(valuesEqual(a, b)));
         break;
       }
+      case OP_DUP:
+        push(peek(0));
+        break;
 //< Types of Values interpret-equal
 //> Types of Values interpret-comparison
       case OP_GREATER:  BINARY_OP(BOOL_VAL, >); break;

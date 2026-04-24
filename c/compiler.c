@@ -72,8 +72,19 @@ typedef struct {
 //> Closures is-captured-field
   bool isCaptured;
 //< Closures is-captured-field
+  bool isConst;
 } Local;
 //< Local Variables local-struct
+typedef struct Loop {
+  int start;
+  int continueTarget;
+  int scopeDepth;
+  struct Loop* enclosing;
+} Loop;
+
+typedef struct {
+  Token name;
+} ConstGlobal;
 //> Closures upvalue-struct
 typedef struct {
   uint8_t index;
@@ -106,11 +117,14 @@ typedef struct Compiler {
   FunctionType type;
 
 //< Calls and Functions function-fields
-  Local locals[UINT8_COUNT];
+  Local locals[UINT16_MAX];
   int localCount;
 //> Closures upvalues-array
   Upvalue upvalues[UINT8_COUNT];
 //< Closures upvalues-array
+  ConstGlobal constGlobals[UINT16_MAX];
+  int constGlobalCount;
+  Loop* currentLoop;
   int scopeDepth;
 } Compiler;
 //< Local Variables compiler-struct
@@ -303,6 +317,8 @@ static void initCompiler(Compiler* compiler, FunctionType type) {
   compiler->type = type;
 //< Calls and Functions init-compiler
   compiler->localCount = 0;
+  compiler->constGlobalCount = 0;
+  compiler->currentLoop = NULL;
   compiler->scopeDepth = 0;
 //> Calls and Functions init-function
   compiler->function = newFunction();
@@ -321,6 +337,7 @@ static void initCompiler(Compiler* compiler, FunctionType type) {
 //> Closures init-zero-local-is-captured
   local->isCaptured = false;
 //< Closures init-zero-local-is-captured
+  local->isConst = false;
 /* Calls and Functions init-function-slot < Methods and Initializers slot-zero
   local->name.start = "";
   local->name.length = 0;
@@ -405,6 +422,8 @@ static void expression();
 //> Global Variables forward-declarations
 static void statement();
 static void declaration();
+static void continueStatement();
+static void switchStatement();
 //< Global Variables forward-declarations
 static ParseRule* getRule(TokenType type);
 static void parsePrecedence(Precedence precedence);
@@ -490,7 +509,7 @@ static int resolveUpvalue(Compiler* compiler, Token* name) {
 //> Local Variables add-local
 static void addLocal(Token name) {
 //> too-many-locals
-  if (current->localCount == UINT8_COUNT) {
+  if (current->localCount == UINT16_MAX) {
     error("Too many local variables in function.");
     return;
   }
@@ -507,6 +526,7 @@ static void addLocal(Token name) {
 //> Closures init-is-captured
   local->isCaptured = false;
 //< Closures init-is-captured
+  local->isConst = false;
 }
 //< Local Variables add-local
 //> Local Variables declare-variable
@@ -542,6 +562,22 @@ static uint8_t parseVariable(const char* errorMessage) {
   return identifierConstant(&parser.previous);
 }
 //< Global Variables parse-variable
+static bool isConstGlobal(Compiler* compiler, Token* name) {
+  for (Compiler* it = compiler; it != NULL; it = it->enclosing) {
+    for (int i = it->constGlobalCount - 1; i >= 0; i--) {
+      if (identifiersEqual(name, &it->constGlobals[i].name)) return true;
+    }
+  }
+  return false;
+}
+
+static void addConstGlobal(Token name) {
+  if (current->constGlobalCount == UINT16_MAX) {
+    error("Too many const globals in script.");
+    return;
+  }
+  current->constGlobals[current->constGlobalCount++].name = name;
+}
 //> Local Variables mark-initialized
 static void markInitialized() {
 //> Calls and Functions check-depth
@@ -724,9 +760,11 @@ static void namedVariable(Token name, bool canAssign) {
 //> Local Variables named-local
   uint8_t getOp, setOp;
   int arg = resolveLocal(current, &name);
+  bool isConst = false;
   if (arg != -1) {
     getOp = OP_GET_LOCAL;
     setOp = OP_SET_LOCAL;
+    isConst = current->locals[arg].isConst;
 //> Closures named-variable-upvalue
   } else if ((arg = resolveUpvalue(current, &name)) != -1) {
     getOp = OP_GET_UPVALUE;
@@ -736,6 +774,7 @@ static void namedVariable(Token name, bool canAssign) {
     arg = identifierConstant(&name);
     getOp = OP_GET_GLOBAL;
     setOp = OP_SET_GLOBAL;
+    isConst = isConstGlobal(current, &name);
   }
 //< Local Variables named-local
 /* Global Variables read-named-variable < Global Variables named-variable
@@ -749,19 +788,34 @@ static void namedVariable(Token name, bool canAssign) {
 //> named-variable-can-assign
   if (canAssign && match(TOKEN_EQUAL)) {
 //< named-variable-can-assign
+    if (isConst) {
+      error("Cannot assign to const variable.");
+    }
     expression();
 /* Global Variables named-variable < Local Variables emit-set
     emitBytes(OP_SET_GLOBAL, arg);
 */
 //> Local Variables emit-set
-    emitBytes(setOp, (uint8_t)arg);
+    if (setOp == OP_SET_LOCAL && arg > UINT8_MAX) {
+      emitByte(OP_SET_LOCAL_LONG);
+      emitByte((arg >> 8) & 0xff);
+      emitByte(arg & 0xff);
+    } else {
+      emitBytes(setOp, (uint8_t)arg);
+    }
 //< Local Variables emit-set
   } else {
 /* Global Variables named-variable < Local Variables emit-get
     emitBytes(OP_GET_GLOBAL, arg);
 */
 //> Local Variables emit-get
-    emitBytes(getOp, (uint8_t)arg);
+    if (getOp == OP_GET_LOCAL && arg > UINT8_MAX) {
+      emitByte(OP_GET_LOCAL_LONG);
+      emitByte((arg >> 8) & 0xff);
+      emitByte(arg & 0xff);
+    } else {
+      emitBytes(getOp, (uint8_t)arg);
+    }
 //< Local Variables emit-get
   }
 //< named-variable
@@ -870,6 +924,7 @@ ParseRule rules[] = {
   [TOKEN_LEFT_BRACE]    = {NULL,     NULL,   PREC_NONE}, // [big]
   [TOKEN_RIGHT_BRACE]   = {NULL,     NULL,   PREC_NONE},
   [TOKEN_COMMA]         = {NULL,     NULL,   PREC_NONE},
+  [TOKEN_COLON]         = {NULL,     NULL,   PREC_NONE},
 /* Compiling Expressions rules < Classes and Instances table-dot
   [TOKEN_DOT]           = {NULL,     NULL,   PREC_NONE},
 */
@@ -927,7 +982,11 @@ ParseRule rules[] = {
 //> Jumping Back and Forth table-and
   [TOKEN_AND]           = {NULL,     and_,   PREC_AND},
 //< Jumping Back and Forth table-and
+  [TOKEN_CASE]          = {NULL,     NULL,   PREC_NONE},
   [TOKEN_CLASS]         = {NULL,     NULL,   PREC_NONE},
+  [TOKEN_CONST]         = {NULL,     NULL,   PREC_NONE},
+  [TOKEN_CONTINUE]      = {NULL,     NULL,   PREC_NONE},
+  [TOKEN_DEFAULT]       = {NULL,     NULL,   PREC_NONE},
   [TOKEN_ELSE]          = {NULL,     NULL,   PREC_NONE},
 /* Compiling Expressions rules < Types of Values table-false
   [TOKEN_FALSE]         = {NULL,     NULL,   PREC_NONE},
@@ -964,6 +1023,7 @@ ParseRule rules[] = {
 //> Methods and Initializers table-this
   [TOKEN_THIS]          = {this_,    NULL,   PREC_NONE},
 //< Methods and Initializers table-this
+  [TOKEN_SWITCH]        = {NULL,     NULL,   PREC_NONE},
 /* Compiling Expressions rules < Types of Values table-true
   [TOKEN_TRUE]          = {NULL,     NULL,   PREC_NONE},
 */
@@ -1187,20 +1247,34 @@ static void funDeclaration() {
 }
 //< Calls and Functions fun-declaration
 //> Global Variables var-declaration
-static void varDeclaration() {
+static void varDeclaration(bool isConst) {
   uint8_t global = parseVariable("Expect variable name.");
+  Token name = parser.previous;
+
+  if (current->scopeDepth > 0) {
+    current->locals[current->localCount - 1].isConst = isConst;
+  }
 
   if (match(TOKEN_EQUAL)) {
     expression();
   } else {
+    if (isConst) {
+      error("Const variable must be initialized.");
+    }
     emitByte(OP_NIL);
   }
   consume(TOKEN_SEMICOLON,
           "Expect ';' after variable declaration.");
 
   defineVariable(global);
+  if (current->scopeDepth == 0 && isConst) {
+    addConstGlobal(name);
+  }
 }
 //< Global Variables var-declaration
+static void constDeclaration() {
+  varDeclaration(true);
+}
 //> Global Variables expression-statement
 static void expressionStatement() {
   expression();
@@ -1213,6 +1287,11 @@ static void forStatement() {
 //> for-begin-scope
   beginScope();
 //< for-begin-scope
+  Loop loop;
+  loop.scopeDepth = current->scopeDepth;
+  loop.enclosing = current->currentLoop;
+  loop.continueTarget = -1;
+  current->currentLoop = &loop;
   consume(TOKEN_LEFT_PAREN, "Expect '(' after 'for'.");
 /* Jumping Back and Forth for-statement < Jumping Back and Forth for-initializer
   consume(TOKEN_SEMICOLON, "Expect ';'.");
@@ -1221,13 +1300,17 @@ static void forStatement() {
   if (match(TOKEN_SEMICOLON)) {
     // No initializer.
   } else if (match(TOKEN_VAR)) {
-    varDeclaration();
+    varDeclaration(false);
+  } else if (match(TOKEN_CONST)) {
+    varDeclaration(true);
   } else {
     expressionStatement();
   }
 //< for-initializer
 
   int loopStart = currentChunk()->count;
+  loop.start = loopStart;
+  loop.continueTarget = loopStart;
 /* Jumping Back and Forth for-statement < Jumping Back and Forth for-exit
   consume(TOKEN_SEMICOLON, "Expect ';'.");
 */
@@ -1256,6 +1339,7 @@ static void forStatement() {
 
     emitLoop(loopStart);
     loopStart = incrementStart;
+    loop.continueTarget = incrementStart;
     patchJump(bodyJump);
   }
 //< for-increment
@@ -1272,6 +1356,7 @@ static void forStatement() {
 //< exit-jump
 //> for-end-scope
   endScope();
+  current->currentLoop = loop.enclosing;
 //< for-end-scope
 }
 //< Jumping Back and Forth for-statement
@@ -1339,6 +1424,12 @@ static void whileStatement() {
 //> loop-start
   int loopStart = currentChunk()->count;
 //< loop-start
+  Loop loop;
+  loop.start = loopStart;
+  loop.continueTarget = loopStart;
+  loop.scopeDepth = current->scopeDepth;
+  loop.enclosing = current->currentLoop;
+  current->currentLoop = &loop;
   consume(TOKEN_LEFT_PAREN, "Expect '(' after 'while'.");
   expression();
   consume(TOKEN_RIGHT_PAREN, "Expect ')' after condition.");
@@ -1352,8 +1443,94 @@ static void whileStatement() {
 
   patchJump(exitJump);
   emitByte(OP_POP);
+  current->currentLoop = loop.enclosing;
 }
 //< Jumping Back and Forth while-statement
+static void continueStatement() {
+  if (current->currentLoop == NULL) {
+    error("Can't use 'continue' outside of a loop.");
+  }
+  consume(TOKEN_SEMICOLON, "Expect ';' after 'continue'.");
+
+  if (current->currentLoop != NULL) {
+    for (int i = current->localCount - 1; i >= 0; i--) {
+      Local* local = &current->locals[i];
+      if (local->depth <= current->currentLoop->scopeDepth) break;
+      emitByte(local->isCaptured ? OP_CLOSE_UPVALUE : OP_POP);
+    }
+    emitLoop(current->currentLoop->continueTarget);
+  }
+}
+
+static void switchStatement() {
+  consume(TOKEN_LEFT_PAREN, "Expect '(' after 'switch'.");
+  expression();
+  consume(TOKEN_RIGHT_PAREN, "Expect ')' after switch value.");
+  consume(TOKEN_LEFT_BRACE, "Expect '{' before switch cases.");
+
+  int endJumps[256];
+  int endJumpCount = 0;
+  int caseSkipJump = -1;
+  bool hasDefault = false;
+
+  while (!check(TOKEN_RIGHT_BRACE) && !check(TOKEN_EOF)) {
+    if (match(TOKEN_CASE)) {
+      if (caseSkipJump != -1) {
+        patchJump(caseSkipJump);
+        emitByte(OP_POP);
+      }
+
+      emitByte(OP_DUP);
+      expression();
+      consume(TOKEN_COLON, "Expect ':' after case value.");
+      emitByte(OP_EQUAL);
+      caseSkipJump = emitJump(OP_JUMP_IF_FALSE);
+      emitByte(OP_POP);
+
+      while (!check(TOKEN_CASE) &&
+             !check(TOKEN_DEFAULT) &&
+             !check(TOKEN_RIGHT_BRACE) &&
+             !check(TOKEN_EOF)) {
+        statement();
+      }
+
+      if (endJumpCount == 256) {
+        error("Too many case clauses in switch.");
+      } else {
+        endJumps[endJumpCount++] = emitJump(OP_JUMP);
+      }
+    } else if (match(TOKEN_DEFAULT)) {
+      if (hasDefault) error("Can't have more than one default case.");
+      hasDefault = true;
+      if (caseSkipJump != -1) {
+        patchJump(caseSkipJump);
+        emitByte(OP_POP);
+        caseSkipJump = -1;
+      }
+      consume(TOKEN_COLON, "Expect ':' after 'default'.");
+      while (!check(TOKEN_CASE) &&
+             !check(TOKEN_DEFAULT) &&
+             !check(TOKEN_RIGHT_BRACE) &&
+             !check(TOKEN_EOF)) {
+        statement();
+      }
+    } else {
+      errorAtCurrent("Expect 'case' or 'default' in switch.");
+      break;
+    }
+  }
+
+  if (caseSkipJump != -1) {
+    patchJump(caseSkipJump);
+    emitByte(OP_POP);
+  }
+
+  consume(TOKEN_RIGHT_BRACE, "Expect '}' after switch.");
+  for (int i = 0; i < endJumpCount; i++) {
+    patchJump(endJumps[i]);
+  }
+  emitByte(OP_POP);
+}
 //> Global Variables synchronize
 static void synchronize() {
   parser.panicMode = false;
@@ -1362,8 +1539,10 @@ static void synchronize() {
     if (parser.previous.type == TOKEN_SEMICOLON) return;
     switch (parser.current.type) {
       case TOKEN_CLASS:
+      case TOKEN_CONST:
       case TOKEN_FUN:
       case TOKEN_VAR:
+      case TOKEN_SWITCH:
       case TOKEN_FOR:
       case TOKEN_IF:
       case TOKEN_WHILE:
@@ -1397,7 +1576,9 @@ static void declaration() {
   } else if (match(TOKEN_VAR)) {
 //< Calls and Functions match-fun
 //> match-var
-    varDeclaration();
+    varDeclaration(false);
+  } else if (match(TOKEN_CONST)) {
+    constDeclaration();
   } else {
     statement();
   }
@@ -1422,10 +1603,14 @@ static void statement() {
 //> Jumping Back and Forth parse-if
   } else if (match(TOKEN_IF)) {
     ifStatement();
+  } else if (match(TOKEN_SWITCH)) {
+    switchStatement();
 //< Jumping Back and Forth parse-if
 //> Calls and Functions match-return
   } else if (match(TOKEN_RETURN)) {
     returnStatement();
+  } else if (match(TOKEN_CONTINUE)) {
+    continueStatement();
 //< Calls and Functions match-return
 //> Jumping Back and Forth parse-while
   } else if (match(TOKEN_WHILE)) {

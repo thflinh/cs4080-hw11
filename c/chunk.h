@@ -22,9 +22,11 @@ typedef enum {
 //< Global Variables pop-op
 //> Local Variables get-local-op
   OP_GET_LOCAL,
+  OP_GET_LOCAL_LONG,
 //< Local Variables get-local-op
 //> Local Variables set-local-op
   OP_SET_LOCAL,
+  OP_SET_LOCAL_LONG,
 //< Local Variables set-local-op
 //> Global Variables get-global-op
   OP_GET_GLOBAL,
@@ -47,6 +49,7 @@ typedef enum {
   OP_GET_SUPER,
 //< Superclasses get-super-op
 //> Types of Values comparison-ops
+  OP_DUP,
   OP_EQUAL,
   OP_GREATER,
   OP_LESS,
